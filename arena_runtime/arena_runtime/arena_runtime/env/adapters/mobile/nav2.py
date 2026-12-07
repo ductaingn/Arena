@@ -54,6 +54,13 @@ _REDISPATCH_MIN_S = 2.0
             kind=DisplayKind.MAP,
             style_json=StyleSpec(alpha=0.7, enabled=False, extra={"rviz": {"Color Scheme": "costmap"}}).to_json(),
         ),
+        AdapterDisplayHint(  # what arena_social_cost_layer alone paints (its zones and aids), when it runs
+            name="Social Zones",
+            topic="{ns}/global_costmap/social_cost_layer/zones",
+            topic_type="nav_msgs/OccupancyGrid",
+            kind=DisplayKind.MAP,
+            style_json=StyleSpec(alpha=0.8, extra={"rviz": {"Color Scheme": "costmap"}}).to_json(),
+        ),
         AdapterDisplayHint(
             name="Local Plan",
             topic="{ns}/local_plan",
