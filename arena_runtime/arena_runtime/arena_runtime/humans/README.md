@@ -83,7 +83,7 @@ joint angles are committed to the `arena_peds` bus.  For each `Pedestrian` in
 the outgoing message it checks `ped.joint_state.name`:
 
 - **non-empty**: upstream backend supplied its own joint state (override path: an upstream producer that already computes joint angles).
-- **empty**: `publish_arena_peds` calls `AnimationManager.compute` (`GaitGenerator` for idle/walk/run, clip playback and overlays for everything else) and fills the field with bare semantic joint names (42 DOF, no body suffix).
+- **empty**: `publish_arena_peds` calls `AnimationManager.compute` (`GaitGenerator` for idle/walk/run, clip playback and overlays for everything else) and fills the field with bare semantic joint names (42 DOF, no body suffix). Each ped steps by the change of the message's header stamp, the pose time the backend stamped it with (node time when unstamped), so gestures and gait move on the clock of the pose they ride on.
   Digit DOFs follow: the hand shape of a playing clip ([`hands.py`](hands.py)) over the grasp of each hand the agent type's `pose.hold: {l|r: <grip radius m> | {radius, angle, curls, wrap}}` names (`angle` turns the cylinder in the palm for a diagonal grip, `curls` gives a character's own curls, e.g. from the retarget's `--hold`, `wrap` closes the thumb over the fingers). `hands.grasp` solves that grasp on the template hand: each finger curls until it touches a cylinder of the radius lying across the palm, the thumb settles where it keeps the most room from the cylinder and the closed index finger. `hands.palm_frame` gives the same cylinder's centre and axis on any posed hand, so a prop can be placed in the fist.
 
 The profile comes from the ped's agent type, or, while the ped is in a humansim interaction (`Pedestrian.interaction_id` >= 0), from the type's
@@ -101,6 +101,8 @@ joints section of [`JOINTS.md`](JOINTS.md).
 
 The same message goes out again on `<namespace>/sim_peds`, which the Gazebo pedestrian plugin reads: unchanged in a spread
 world, every ped moved into the simulator frame by `Realizer.placement()` when the levels are stacked (`world.levels`).
+Each message on `arena_peds` is also broadcast to TF, one transform per ped from the message frame to
+`<name>/base_link` at its pose.
 
 ## Resting on furniture
 
@@ -142,7 +144,9 @@ is measured off its skin (`meshes/<name>.dae`) with the arena-assets human build
 The walk and run poses `GaitGenerator` emits come from the gait profiles in [`profiles/`](profiles/)
 ([`profile.py`](profile.py): a mean plus harmonics per joint, read at the gait phase). A library entry
 `{same_as: <stem>, still: true}` is that profile's mean pose with the harmonics dropped, the standing pose of a
-person holding an aid. [`fit.py`](fit.py) turns a walking clip into such a profile:
+person holding an aid. Resolving a gait re-fits its head triple so the head holds its roll and yaw over the pelvis
+while the trunk sways, its nod kept ([`steady.py`](steady.py)). [`fit.py`](fit.py) turns a walking clip into such a
+profile:
 
 ```
 python3 -m arena_runtime.humans.fit walk_slow.npy -o walk_slow.yaml --speed 0.8 --report walk_slow.json
@@ -385,15 +389,18 @@ advanced along their stored twist since receipt for at most
 `POSSESSION_EXTRAPOLATION_S` (0.2 s), everything else passes through untouched, and the caller's message is never
 mutated (hunav hands a persistent container to both funnels). Substituted
 entries get `gait_phase` re-stamped from the base's own `GaitGenerator`
-phase table, engines never see the publisher's zero. Both funnels compile
+phase table, engines never see the publisher's zero. `publish_arena_peds` never takes a possessed
+ped's `gait_phase` as a phase override, so the generator keeps advancing it. Both funnels compile
 the substituted joint angles into the body pose (`wire.fill_body`), so a
 possessed walker animates in every simulator.
 
 `human/move` (`srv/MovePedestrians`, env-level) is a teleport served by the
 base, only `name` and `pose` are read. Known peds are moved in place (no
 `forget()` round-trip, that would reset spawn bookkeeping) and relayed via
-`pedestrian_move`, everything else returns `NOT_FOUND` per item. A move does
-not claim possession.
+`pedestrian_move`, everything else returns `NOT_FOUND` per item. arena_humansim
+also teleports the engine agent to the pose (`TeleportAgents`, heading
+included), so the move sticks instead of being overwritten by the next engine
+frame. A move does not claim possession.
 
 The reset gate opens at the end of `spawn_dynamic_obstacles` (which also
 indexes each ped under both its name and its sim_path, the bus name differs
@@ -477,7 +484,7 @@ in Lyon to `madras_topview`, and `arena asset import scenario glow <YYYY-mm-ddTH
 possession stream rate (20 Hz) publishes every possessed ped and every
 tracked robot on the engine's `world_state` topic, pose and world-frame
 velocity both, each robot sized by its footprint's disc radius (the mobile cap's
-`radius`, else the padded footprint's circumradius, 0.3 m without a mobile cap). Possessed peds that are known engine agents go out under
+`radius`, the circumradius of its unpadded footprint unless authored, 0.3 m without a mobile cap). Possessed peds that are known engine agents go out under
 the engine's own agent id, so the engine keeps its internal copy in full
 sync: pose slaved to the feed, velocity carried through so neighboring
 agents anticipate the motion, autonomy suspended while the lease is
@@ -485,6 +492,10 @@ fresh, and the agent resumes from right there when possession ends. Ids
 the engine does not recognize become transient external obstacles in its
 force pool instead. Either way the crowd sees and avoids a possessed ped,
 walking or parked.
+
+The roster goes out on every engine frame and at `TICK_RATE` (50 Hz) of sim time, stamped with its render time:
+`RENDER_LAG_FRAMES` (2) engine dt behind the sim clock, lerped between the three newest engine frames, so the pose
+times of successive rosters advance with the clock.
 
 Every tracked robot goes out twice under one agent id: under its own name
 (`jackal`, `jackal_1`) and under `robot_<i>`, its index in spawn order. The
@@ -538,6 +549,10 @@ and the engine's `viz` layers carry it, and a TF lookup into `map` places them. 
 on both sides: spawn poses, waypoints, walls, world objects, regions, robot and possessed poses are un-shifted
 going in (`world_state` is stamped `<prefix>/map`), agent poses, gesture targets, flow agents and the engine's
 marker layers are shifted coming out and stamped `map`. Nothing engine-side knows the offset.
+
+Walls reach the engine as segments (`AddWalls`). A wall whose layers below 2 m are at most 0.1 m thick goes as
+its center line, a thicker one (a gate cabinet, a counter) as the four edges of its thickest such layer, named
+`<wall>/<i>`, so walkers keep their radius from its faces instead of its center.
 
 World objects go to the engine with what the model annotation and the scenario entry say: `bounding_box`,
 `hoi`, `capacity`, `satisfies`, `interaction_radius`, `formation`, and seats. The annotation's seats are its

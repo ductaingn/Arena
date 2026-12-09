@@ -13,7 +13,7 @@
 [submodule "arena_isaac"]
 	path = arena_isaac
 	url = https://github.com/ductaingn/arena-isaac.git
-	branch = fix/first-pose-at-once
+	branch = fix/first-spawn-pose
 	update = checkout
 [submodule "arena_training"]
 	path = arena_training
@@ -23,17 +23,17 @@
 [submodule "arena_planners"]
 	path = arena_planners
 	url = https://github.com/ductaingn/arena_planners.git
-	branch = feature/aid-zones
+	branch = feature/capability-zones
 	update = checkout
 [submodule "arena_robots"]
 	path = arena_robots
 	url = https://github.com/ductaingn/arena_robots.git
-	branch = config/turtlebot-low-camera
+	branch = config/turtlebot-vision-camera
 	update = checkout
 [submodule "humansim"]
 	path = humansim
 	url = https://github.com/ductaingn/humansim.git
-	branch = feature/cane-robot-halt
+	branch = feature/aid-user-motion
 	update = checkout
 [submodule "arena_auditory"]
 	path = arena_auditory
@@ -63,5 +63,10 @@
 [submodule "utils/arena_rclpy_mixins"]
 	path = utils/arena_rclpy_mixins
 	url = https://github.com/voshch/arena-rclpy-mixins.git
+	branch = jazzy
+	update = checkout
+[submodule "task_layers/casper"]
+	path = task_layers/casper
+	url = https://github.com/voshch/arena-casper.git
 	branch = jazzy
 	update = checkout
