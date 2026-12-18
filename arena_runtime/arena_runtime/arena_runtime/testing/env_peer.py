@@ -53,7 +53,7 @@ def _peer_class(modes: TaskModes) -> type:
     import rclpy.action
     from arena_humansim_msgs import srv as humansim_srv
     from arena_humansim_msgs.msg import AgentMeta
-    from arena_people_msgs.msg import Pedestrian, Pedestrians
+    from arena_people_msgs.msg import Pedestrian, PedestrianFrame, Pedestrians
     from arena_people_msgs.srv import MovePedestrians
     from arena_rclpy_mixins.params import Param, declare
     from arena_rclpy_mixins.ROSParamServer import ROSParamServer
@@ -100,13 +100,14 @@ def _peer_class(modes: TaskModes) -> type:
             self.humansim: list[tuple[str, object]] = []
             self.running_goal = False
             self.cancelled = False
+            self.goal_reset = False
             self.pub_episode = self.create_publisher(EpisodeRecord, f"{self.fqn}/state/episode", _latched(20))
             self.pub_queue = self.create_publisher(EpisodeRecord, f"{self.fqn}/state/queue", _latched(10))
             self.pub_resetting = self.create_publisher(Bool, f"{self.fqn}/state/resetting", _latched())
             self.pub_world = self.create_publisher(String, f"{self.fqn}/state/world", _latched())
             self.pub_semantics = self.create_publisher(SemanticSnapshot, f"{self.fqn}/state/semantics", _latched())
             self.pub_robots = self.create_publisher(RobotFleet, f"{self.fqn}/state/robots", _latched())
-            self.pub_peds = self.create_publisher(Pedestrians, f"{self.env}/arena_peds", 10)
+            self.pub_peds = self.create_publisher(PedestrianFrame, f"{self.env}/arena_peds", 10)
             self.pub_resetting.publish(Bool(data=False))
             self.pub_world.publish(String(data="map_empty"))
             state = RobotState()
@@ -187,6 +188,7 @@ def _peer_class(modes: TaskModes) -> type:
         def on_reset(self, request: srv.ResetEpisode.Request, response: srv.ResetEpisode.Response) -> srv.ResetEpisode.Response:
             self.resets.append((request.world, request.seed))
             current = self.episode_id
+            self.goal_reset = self.running_goal
 
             def finish() -> None:
                 self.publish_record(EpisodeRecord.SKIPPED, current, info="reset")
@@ -284,9 +286,12 @@ def _peer_class(modes: TaskModes) -> type:
             return response
 
         def publish_peds(self) -> None:
-            msg = Pedestrians(pedestrians=[Pedestrian(name="adult_1", id=1, pose=_pose(2.0, 3.0), animation_state=Pedestrian.WALKING, agent_type="adult")])
-            msg.header.frame_id = "map"
-            self.pub_peds.publish(msg)
+            from std_msgs.msg import Header
+
+            from arena_runtime.humans.wire import pedestrian_frame
+
+            peds = [Pedestrian(name="adult_1", id=1, pose=_pose(2.0, 3.0), animation_state=Pedestrian.WALKING, agent_type="adult")]
+            self.pub_peds.publish(pedestrian_frame(peds, Header(frame_id="map")))
 
         def on_move_peds(self, request: MovePedestrians.Request, response: MovePedestrians.Response) -> MovePedestrians.Response:
             self.ped_moves.append(request)
@@ -295,6 +300,7 @@ def _peer_class(modes: TaskModes) -> type:
 
         def on_execute(self, handle: ServerGoalHandle) -> RunEpisode.Result:
             self.running_goal = True
+            self.goal_reset = False
             try:
                 current = self.episode_id + 1
                 world = handle.request.world
@@ -309,6 +315,9 @@ def _peer_class(modes: TaskModes) -> type:
                         self.publish_record(EpisodeRecord.SKIPPED, current, seed=handle.request.seed, info="cancelled")
                         handle.canceled()
                         return RunEpisode.Result(state=RunEpisode.Result.SKIPPED, info="cancelled", episode_id=current)
+                    if self.goal_reset:
+                        handle.abort()
+                        return RunEpisode.Result(state=RunEpisode.Result.SKIPPED, info="reset", episode_id=current)
                     time.sleep(0.02)
                 self.publish_record(EpisodeRecord.SUCCESS, current, seed=handle.request.seed, info="finished after 0.3s")
                 handle.succeed()

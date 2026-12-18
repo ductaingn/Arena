@@ -1,3 +1,4 @@
+import array
 import asyncio
 import copy
 import itertools
@@ -18,6 +19,7 @@ import isaacsim_msgs.msg
 import launch
 import launch.event_handlers
 import launch_ros
+import numpy as np
 import rclpy.task
 import std_msgs.msg
 import std_srvs.srv
@@ -35,6 +37,7 @@ from arena_rclpy_mixins.params import declare
 from arena_rclpy_mixins.shared import Namespace
 from arena_rclpy_mixins.Time import Time
 from arena_robots.caps import BodySpec
+from arena_robots.helpers import Helper
 from arena_simulation_setup.shared import Light as LightDefinition
 from arena_simulation_setup.shared import Obstacle as ObstacleDefinition
 from arena_simulation_setup.shared import cct_to_rgb
@@ -75,6 +78,7 @@ from launch_ros.parameters_type import SomeParameterFile, SomeParametersDict
 
 from arena_runtime._node import NodeInterface
 from arena_runtime.flags import ObstaclesOptim, obstacles_optim_level
+from arena_runtime.humans.wire import pedestrian_frame
 from arena_runtime.node_params import NodeParams
 from arena_runtime.shared import Ceiling as CeilingDefinition
 from arena_runtime.shared import (
@@ -93,13 +97,13 @@ from arena_runtime.sim._articulation import ArticulatedObject, command_fields, l
 from arena_runtime.sim._articulation import JointCommand as ArticulatedCommand
 from arena_runtime.sim._control import (
     effective_control_yaml,
-    odom_relay_node,
     robot_controllers,
     state_publisher_node,
-    twist_stamper_node,
+    twist_stamper,
 )
 from arena_runtime.sim._interface import offset_pose, resolve_obstacle_box
-from arena_runtime.sim._robot import render_robot
+from arena_runtime.sim._renderer import Renderer
+from arena_runtime.sim._robot import render_robot, without_rendered_sensors
 from arena_runtime.sim._urdf import transform_urdf_for_bridge
 from arena_runtime.sim._walls import realize_renderable, sloped_box
 from arena_runtime.sim.loop_rates import LoopConstraints, LoopRates
@@ -238,6 +242,7 @@ class IsaacSimulator(BaseSim, NodeInterface):
     SIM_NAME = 'isaac'
     STACKS_LEVELS = True
     ARTICULATED_PHYSICS = True
+    OBJECT_POSES_TOPIC = '/isaac/object_poses'
 
     def __init__(self, **kwargs: typing.Unpack[SimKwargs]) -> None:
         """Initialize IsaacSimulator"""
@@ -274,7 +279,7 @@ class IsaacSimulator(BaseSim, NodeInterface):
             SpawnWalls=self.node.create_client_wrapper(SpawnWalls, "/isaac/SpawnWalls"),
             WeldPrim=self.node.create_client_wrapper(WeldPrim, "/isaac/WeldPrim"),
         )
-        self._peds_publisher = self.node.create_publisher(arena_people_msgs.msg.Pedestrians, "/isaac/arena_peds", 10)
+        self._peds_publisher = self.node.create_publisher(arena_people_msgs.msg.PedestrianFrame, "/isaac/arena_peds", 10)
 
         self._robot_prims: dict[str, str] = {}
         self._map_offsets: dict[str, tuple[float, float, float]] = {}
@@ -283,13 +288,16 @@ class IsaacSimulator(BaseSim, NodeInterface):
         self._box_centers: dict[str, tuple[float, float, float]] = {}
 
     def robot_controllers(self, robot: Robot) -> list[str]:
-        return robot_controllers(arena_robots.Robot.RobotIdentifier(robot.model.name).resolve_sync(), robot.resolved_assembly)
+        return robot_controllers(arena_robots.Robot.RobotIdentifier(robot.model.name).resolve_sync(), robot.resolved_assembly, policy=robot.policy)
+
+    def robot_helpers(self, robot: Robot) -> list[Helper]:
+        return twist_stamper(robot)
 
     async def robot_spawn(self, robots: Sequence[Robot]) -> Sequence[bool]:
         async def impl(robot: Robot) -> bool:
             try:
                 robot_config = await arena_robots.Robot.RobotIdentifier(robot.model.name).resolve()
-                served = render_robot(robot, robot_config, optim=declare(self.node, NodeParams.OPTIM).value, sensor_prefix='')
+                served = without_rendered_sensors(render_robot(robot, robot_config, optim=declare(self.node, NodeParams.OPTIM).value, sensor_prefix=''), self.RENDERED_SENSORS)
 
                 robot_params = robot_config.model_params
                 body = robot.body_of(robot_config)
@@ -298,7 +306,7 @@ class IsaacSimulator(BaseSim, NodeInterface):
 
                 control_spec = robot_params.control
                 is_ros2_control = control_spec is not None and control_spec.is_ros2_control
-                relays_odom = control_spec is not None and is_ros2_control and body.odom_topic != "odom"
+                controller_odom = control_spec is not None and is_ros2_control and body.odom_topic != "odom"
 
                 spawn_res = await self._clients.SpawnUrdf.call_timeout(
                     SpawnUrdf.Request(
@@ -312,7 +320,7 @@ class IsaacSimulator(BaseSim, NodeInterface):
                         pose=self._placed(robot.pose).to_msg(),
                         cmd_vel_topic=self.node.service_namespace(robot.name, 'cmd_vel'),
                         joint_states_topic=self.node.service_namespace(robot.name, 'joint_states'),
-                        odom_topic='' if relays_odom else self.node.service_namespace(robot.name, 'odom'),
+                        odom_topic='' if controller_odom else self.node.service_namespace(robot.name, 'odom'),
                     )
                 )
                 if spawn_res is None or not spawn_res.path:
@@ -362,7 +370,7 @@ class IsaacSimulator(BaseSim, NodeInterface):
         body: BodySpec,
         urdf_path: str,
     ) -> None:
-        """Launch RSP, and (if ros2_control) controller_manager + twist_stamper."""
+        """Launch RSP, and (if ros2_control) controller_manager."""
         ns = str(self.node.service_namespace(robot.name))
         with open(urdf_path) as f:
             description = f.read()
@@ -393,6 +401,7 @@ class IsaacSimulator(BaseSim, NodeInterface):
                     base_frame=robot.body_of(robot_config).base_frame,
                     odom_frame=robot.odom_frame(robot_config),
                     drives=robot.drives_of(robot_config),
+                    policy=robot.policy,
                 )
                 if control_spec.config is not None
                 else None
@@ -408,6 +417,7 @@ class IsaacSimulator(BaseSim, NodeInterface):
                 name='controller_manager',
                 output='screen',
                 parameters=cm_params,
+                remappings=[] if body.odom_topic == "odom" else [(body.odom_topic, "odom")],
             )
             ld.add_action(cm_node)
             urdf_pub_node = launch_ros.actions.Node(
@@ -425,18 +435,12 @@ class IsaacSimulator(BaseSim, NodeInterface):
                     )
                 )
             )
-            ld.add_action(
-                twist_stamper_node(
-                    body.cmd_vel_topic,
-                    robot.frame.tf(body.base_frame),
-                )
-            )
-            if body.odom_topic != "odom":
-                ld.add_action(odom_relay_node(body.odom_topic))
 
         await self._track_robot_stack(robot.sim_path, ld)
 
     async def obstacle_spawn(self, obstacles: Sequence[Obstacle]) -> Sequence[bool]:
+
+        masses = dict(zip((o.name for o in obstacles), await asyncio.gather(*map(self._loose_mass, obstacles)), strict=True))
 
         async def build_prim(obstacle: Obstacle) -> Prim | None:
             try:
@@ -448,7 +452,7 @@ class IsaacSimulator(BaseSim, NodeInterface):
                 self._logger.debug(traceback.format_exc())
                 return None
             assert model.path is not None, f"USD model {model.name} must have a valid file path"
-            prim = Prim(is_static=True)
+            prim = Prim(is_static=True, dynamic=masses[obstacle.name] is not None, mass=masses[obstacle.name] or 0.0)
             prim.usd_path = str(model.path)
             prim.name = self._NS_PRIM(obstacle.name)
             prim.pose = self._placed(obstacle.pose).to_msg()
@@ -473,7 +477,7 @@ class IsaacSimulator(BaseSim, NodeInterface):
                 size = tuple(d * f for d, f in zip(size, s, strict=True))
                 center = tuple(c * f for c, f in zip(center, s, strict=True))
             name = self._NS_PRIM(obstacle.name)
-            ok = bool(await self.spawn_box(name, size, offset_pose(obstacle.pose, center)))
+            ok = bool(await self.spawn_box(name, size, offset_pose(obstacle.pose, center), mass=masses[obstacle.name]))
             if ok:
                 self._box_centers[name] = center
             return ok
@@ -489,6 +493,9 @@ class IsaacSimulator(BaseSim, NodeInterface):
             for i, prim in zip(mesh_indices, prims, strict=True):
                 results[i] = (prim is not None) and bool(next(response_iter))
 
+        for obstacle, ok in zip(obstacles, results, strict=True):
+            if ok and masses[obstacle.name] is not None:
+                self._track_physics(obstacle)
         return tuple(results)
 
     async def _articulated_spawn(self, objects: Sequence[ArticulatedObject]) -> Sequence[bool]:
@@ -516,6 +523,13 @@ class IsaacSimulator(BaseSim, NodeInterface):
             return [None] * len(commands)
         return [dict(zip(reading.joints, reading.position, strict=True)) if reading.found else None for reading in response.readings]
 
+    def _physics_name(self, obstacle: Obstacle) -> str:
+        return str(self._NS_PRIM(obstacle.name))
+
+    def _physics_pose(self, obstacle: Obstacle, pose: Pose) -> Pose:
+        center = self._box_centers.get(self._NS_PRIM(obstacle.name))
+        return pose if center is None else offset_pose(pose, (-center[0], -center[1], -center[2]))
+
     def _placement(self, obstacle: Obstacle) -> tuple[str, Pose]:
         name = self._NS_PRIM(obstacle.name)
         center = self._box_centers.get(name)
@@ -539,10 +553,10 @@ class IsaacSimulator(BaseSim, NodeInterface):
             return tuple(False for _ in pedestrians)
         return tuple(r == MovePedestrians.Response.SUCCESS for r in res.results)
 
-    async def robot_move(self, robots: Sequence[Robot]) -> Sequence[bool]:
+    async def robot_move(self, robots: Sequence[Robot], *, stand: bool = False) -> Sequence[bool]:
         async def move_robot(robot: Robot) -> bool:
             try:
-                if not await self._move_entity(self._NS_ROBOT(robot.name), robot.pose):
+                if not await self._move_entity(self._NS_ROBOT(robot.name), robot.pose, stand=stand):
                     return False
                 self._track_level(robot.sim_path, robot.pose)
                 return True
@@ -788,19 +802,23 @@ class IsaacSimulator(BaseSim, NodeInterface):
         *,
         velocity: tuple[float, float, float] | None = None,
         comb: bool = False,
+        in_wall: bool = False,
+        mass: float | None = None,
     ) -> bool:
-        """Spawn a box using the SpawnWalls service.
+        """Spawn a box using the SpawnWalls service, a rigid body of `mass` kg when given.
 
         SpawnWalls creates a cube via create_cube(scale=(length, thickness, height)).
         Encoding: the AB vector carries sx (length) and yaw; thickness carries sy; the z
         extent of the start/end points carries sz. This lets a single Wall message
         fully describe a yawed box, a tilted one takes its full orientation from EditPrims.
         """
-        del comb
+        del comb, in_wall
         pose = self._placed(pose)
         wall = _box_wall(name, size, pose)
         wall.velocity = _vector3(velocity or (0.0, 0.0, 0.0))
         wall.is_static = velocity is None
+        wall.dynamic = mass is not None
+        wall.mass = mass or 0.0
         if material is not None:
             wall.material = material_to_msg(await material.resolve())
         req = SpawnWalls.Request()
@@ -880,29 +898,31 @@ class IsaacSimulator(BaseSim, NodeInterface):
         success = tuple(r == SpawnPedestrians.Response.SUCCESS for r in res.results)
 
         await self.pedestrian_update(
-            arena_people_msgs.msg.Pedestrians(
-                pedestrians=[
+            pedestrian_frame(
+                [
                     arena_people_msgs.msg.Pedestrian(
                         name=ped.sim_path,
                         pose=ped.pose.to_msg(),
                     )
                     for status, ped in zip(success, pedestrians, strict=False)
                     if status
-                ]
+                ],
+                std_msgs.msg.Header(),
             )
         )
 
         return success
 
-    async def pedestrian_update(self, pedestrians: arena_people_msgs.msg.Pedestrians) -> Sequence[bool]:
+    async def pedestrian_update(self, frame: arena_people_msgs.msg.PedestrianFrame) -> Sequence[bool]:
         # Published ped names are already sim_paths, matching the spawn key.
         # Latest-wins state stream rides the topic, mirroring gazebo's contract.
         if self._realizer.placement().stacked:
-            pedestrians = copy.deepcopy(pedestrians)
-            for ped in pedestrians.pedestrians:
-                ped.pose = self._placed(Pose.from_msg(ped.pose)).to_msg()
-        self._peds_publisher.publish(pedestrians)
-        return tuple(True for _ in pedestrians.pedestrians)
+            frame = copy.deepcopy(frame)
+            position = np.frombuffer(frame.position, dtype=np.float64).reshape(-1, 3)
+            shifts = np.array([self._shift(x, y) for x, y, _ in position], dtype=np.float64).reshape(-1, 3)
+            frame.position = array.array("d", (position + shifts).tobytes())
+        self._peds_publisher.publish(frame)
+        return tuple(True for _ in frame.name)
 
     def _publish_odom(self, sim_path: str) -> None:
         """Send the robot's map -> odom, the inverse shift of its level, to its odom graph when it changed."""
@@ -932,10 +952,10 @@ class IsaacSimulator(BaseSim, NodeInterface):
 
         return res.ret[0]
 
-    async def _move_entity(self, name: str, pose: Pose) -> bool:
-        return (await self._move_entities([(name, pose)]))[0]
+    async def _move_entity(self, name: str, pose: Pose, *, stand: bool = False) -> bool:
+        return (await self._move_entities([(name, pose)], stand=stand))[0]
 
-    async def _move_entities(self, actions: Sequence[tuple[str, Pose]]) -> Sequence[bool]:
+    async def _move_entities(self, actions: Sequence[tuple[str, Pose]], *, stand: bool = False) -> Sequence[bool]:
         req = EditPrims.Request(
             prims=[
                 Prim(
@@ -945,6 +965,7 @@ class IsaacSimulator(BaseSim, NodeInterface):
                 for name, pose in actions
             ],
             pose=True,
+            stand=stand,
         )
 
         response = await self._clients.EditPrims.call_timeout(req)
@@ -978,3 +999,36 @@ class IsaacSimulator(BaseSim, NodeInterface):
         self._logger.info("Creating IsaacSimulator instance...")
         await self.setup()
         return self
+
+
+class IsaacRenderer(Renderer, IsaacSimulator):
+    """Render-only Isaac Sim, the server strips the physics of everything spawned."""
+
+    SENSORS = frozenset({'camera', 'depth_camera', 'rgbd_camera', 'gpu_lidar'})
+    RENDER_PERIOD = math.inf
+
+    async def robot_spawn(self, robots: Sequence[Robot]) -> Sequence[bool]:
+        async def impl(robot: Robot) -> bool:
+            robot_config = await arena_robots.Robot.RobotIdentifier(robot.model.name).resolve()
+            body = robot.body_of(robot_config)
+            response = await self._clients.SpawnUrdf.call_timeout(
+                SpawnUrdf.Request(
+                    name=self.robot_entity(robot),
+                    urdf_path=str(render_robot(robot, robot_config, optim=declare(self.node, NodeParams.OPTIM).value, sensor_prefix='').path),
+                    robot_model=robot.model.name,
+                    localization=False,
+                    tf_prefix=robot.frame.tf(),
+                    base_frame=body.base_frame,
+                    odom_frame=robot.odom_frame(robot_config),
+                    pose=self._placed(robot.pose).to_msg(),
+                    cmd_vel_topic=self.node.service_namespace(robot.name, 'cmd_vel'),
+                    joint_states_topic='',
+                    odom_topic='',
+                )
+            )
+            return response is not None and bool(response.path)
+
+        return await asyncio.gather(*map(impl, robots))
+
+    async def robot_delete(self, robots: Sequence[Robot]) -> Sequence[bool]:
+        return await asyncio.gather(*(self._delete_entity(self.robot_entity(robot)) for robot in robots))

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import os
 
 import pytest
@@ -52,3 +53,15 @@ def test_optim_tokens_reach_the_env_node_as_its_param() -> None:
 def test_optim_defaults_to_the_environment(monkeypatch) -> None:
     monkeypatch.setenv("ARENA_OPTIM", "no_lidar")
     assert _env_node_parameters()["optim"] == "no_lidar"
+
+
+def test_run_seed_reaches_the_env_node_as_its_param() -> None:
+    assert _env_node_parameters(run_seed="c0ffee")["run_seed"] == "c0ffee"
+
+
+@pytest.mark.parametrize(("planner", "key"), [("mppi", "local_planner"), ("smac_2d", "global_planner")])
+def test_a_nav2_planner_name_sets_the_key_the_bringup_reads(planner: str, key: str) -> None:
+    from arena_robots.bringup.mobile.nav2 import Nav2Bringup
+
+    assert _env_node_parameters(**{"robot.planner": planner})[f"robot.mobile.{key}"] == planner
+    assert key in inspect.signature(Nav2Bringup._launch_arguments).parameters

@@ -5,12 +5,13 @@ FlatsimSimulator is per-env on arena_env_node and mirrors env-namespace state (r
 
 from __future__ import annotations
 
+import array
 import asyncio
 import itertools
 import math
 import traceback
 import typing
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 
 import arena_robots.catalog
 import arena_robots.Robot
@@ -18,30 +19,33 @@ import arena_robots.Sensor
 import launch
 import launch.event_handlers
 import launch_ros.actions
+import numpy as np
+import rclpy.parameter
 import rclpy.qos
 from arena_bringup.constants import SimSimulator
-from arena_people_msgs.msg import Pedestrians
+from arena_people_msgs.msg import PedestrianFrame
 from arena_rclpy_mixins import ArenaMixinNode
 from arena_rclpy_mixins.Async import ClientWrapper, LaunchHandle
 from arena_rclpy_mixins.params import declare
 from arena_rclpy_mixins.qos import reliable
 from arena_rclpy_mixins.Time import Time
+from arena_robots.policies import POLICY_CONTROLLER
 from arena_simulation_setup.tree.assets.Material import MaterialIdentifier
 from arena_simulation_setup.tree.Wall import WallSegment
-from flatsim_msgs.msg import Box, Disc, Discs, EntityPose, EntityPoses, Fan, Outline, Ring, SensorSpec
+from flatsim_msgs.msg import Box, DiscFrame, EntityPose, EntityPoses, Fan, Outline, Ring, SensorSpec
 from flatsim_msgs.msg import Floor as FloorMsg
 from flatsim_msgs.srv import AddFloors, AddOutlines, ControlWorld, DeleteEntities, DeletePrefix, DeleteRobot, Republish, SetRobotPose, SpawnBoxes, SpawnRobot
-from rcl_interfaces.srv import GetParameters
+from rcl_interfaces.srv import GetParameters, SetParameters
 
 from arena_runtime.humans import PED_RADIUS
 from arena_runtime.node_params import NodeParams
-from arena_runtime.shared import DynamicObstacle, Floor, Obstacle, Pose, Robot, Wall
-from arena_runtime.sim import BaseSim, SimKwargs, SimLifecycle, SimUnavailable
+from arena_runtime.shared import DynamicObstacle, Floor, Obstacle, Orientation, Pose, Position, Robot, Wall
+from arena_runtime.sim import BaseSim, SimKwargs, SimLifecycle, SimUnavailable, step_link
 from arena_runtime.sim._control import effective_control_yaml, robot_controllers, state_publisher_node
 from arena_runtime.sim._interface import robot_footprint_radius
-from arena_runtime.sim._robot import render_robot
+from arena_runtime.sim._robot import render_robot, rendered_sensors
 from arena_runtime.sim._urdf import mock_arm_hardware
-from arena_runtime.sim.loop_rates import LoopConstraints, LoopRates
+from arena_runtime.sim.loop_rates import DEFAULT_ROS, LoopConstraints, LoopRates, resolve
 
 from .planar import drive_model
 
@@ -80,29 +84,55 @@ def body_ring(caps: RobotCaps, robot_name: str, logger: RcutilsLogger) -> Ring:
     return Ring(x=[float(point[0]) for point in outline], y=[float(point[1]) for point in outline])
 
 
+class _ControlWorldLink:
+    """Steps as paused control_world requests over the RMW. The runtime learns the new time from /clock."""
+
+    feeds_clock = False
+
+    def __init__(self, host: FlatsimHost) -> None:
+        self._host = host
+
+    async def ensure(self) -> None:
+        await self._host._control.ensure()
+
+    async def step(self, n: int) -> float:
+        return (await self._host._send(True, n)).to_seconds()
+
+
 class FlatsimHost(SimLifecycle):
     """Pauses and steps the flatsim server, which owns /clock, and removes what a departed env left in its world."""
 
     CLOCK_TIMEOUT = 5.0
 
     def __init__(self, node: ArenaMixinNode) -> None:
-        self.rates = LoopRates(physics=_DEFAULT_DT, render=_DEFAULT_DT, ros=_DEFAULT_DT)
         self._node = node
+        self._run_at(_DEFAULT_DT)
         self._control = node.create_client_wrapper(ControlWorld, f'{SERVER}/control_world', qos_profile=SERVICE_QOS)
         self._delete_prefix = node.create_client_wrapper(DeletePrefix, f'{SERVER}/delete_prefix', qos_profile=SERVICE_QOS)
         self._get_parameters = node.create_client_wrapper(GetParameters, f'{SERVER}/get_parameters')
+        self._set_parameters = node.create_client_wrapper(SetParameters, f'{SERVER}/set_parameters')
+        self._step_link = step_link.create(node, lambda: _ControlWorldLink(self))
+
+    def _run_at(self, dt: float) -> None:
+        self._constraints = LoopConstraints(defaults=LoopRates(physics=dt, render=dt, ros=DEFAULT_ROS), fixed=True)
+        self.rates, _ = resolve('flatsim', {}, self._constraints)
 
     async def ensure_ready(self) -> None:
-        await asyncio.gather(self._control.ensure(), self._delete_prefix.ensure(), self._get_parameters.ensure())
+        await asyncio.gather(self._control.ensure(), self._delete_prefix.ensure(), self._get_parameters.ensure(), self._set_parameters.ensure(), self._step_link.ensure())
         response = await self._get_parameters.call_timeout(GetParameters.Request(names=['physics_dt']))
         if response is None or not response.values:
             raise SimUnavailable(f'flatsim: no physics_dt from {SERVER}/get_parameters')
-        dt = response.values[0].double_value
-        self.rates = LoopRates(physics=dt, render=dt, ros=dt)
+        self._run_at(response.values[0].double_value)
 
     def loop_constraints(self) -> LoopConstraints:
-        """The server's physics_dt for every loop, set when the server starts."""
-        return LoopConstraints(defaults=self.rates, fixed=True)
+        """The server's physics_dt for physics and render, set when the server starts."""
+        return self._constraints
+
+    async def apply_loop_rates(self, rates: LoopRates) -> None:
+        response = await self._set_parameters.call_timeout(SetParameters.Request(parameters=[rclpy.parameter.Parameter('ros_dt', value=rates.ros).to_parameter_msg()]))
+        if response is None or not response.results[0].successful:
+            raise RuntimeError(f'flatsim: ros_dt {rates.ros:g} not accepted by {SERVER}/set_parameters')
+        self.rates = rates
 
     async def _send(self, pause: bool, steps: int = 0) -> Time:
         response = await self._control.call_timeout(ControlWorld.Request(pause=pause, multi_step=steps))
@@ -121,7 +151,7 @@ class FlatsimHost(SimLifecycle):
         return True
 
     async def step_seconds(self, seconds: float) -> float:
-        """Take whole physics steps on the paused server, returns once /clock carries the last one."""
+        """Take whole physics steps on the paused server, returns once the runtime holds the time of the last one."""
         n = round(seconds / self.step_dt)
         if seconds > 0:
             n = max(1, n)
@@ -130,8 +160,10 @@ class FlatsimHost(SimLifecycle):
         chunk = max(1, round(1.0 / self.step_dt))
         reached = self._node.sim_time
         for start in range(0, n, chunk):
-            reached = await self._send(True, min(chunk, n - start))
-        if not await self._node.await_sim_time(reached - Time.from_float(_EPS), freeze_timeout=self.CLOCK_TIMEOUT):
+            reached = Time.from_nanoseconds(round(await self._step_link.step(min(chunk, n - start)) * 1e9))
+        if self._step_link.feeds_clock:
+            self._node.note_sim_time(reached)
+        elif not await self._node.await_sim_time(reached - Time.from_float(_EPS), freeze_timeout=self.CLOCK_TIMEOUT):
             raise SimUnavailable(f'flatsim: /clock silent for {self.CLOCK_TIMEOUT}s after a step')
         return n * self.step_dt
 
@@ -143,10 +175,6 @@ class FlatsimHost(SimLifecycle):
         if response is None:
             raise SimUnavailable(f'flatsim: no answer from {SERVER}/delete_prefix')
         return response.removed
-
-
-def _ped_extent(z: float) -> Extent:
-    return z, z + _PED_HEIGHT
 
 
 def _box_extent(pose: Pose, height: float) -> Extent:
@@ -172,9 +200,27 @@ def _outline(name: str, rings: Iterable[Sequence[Point]], extent: Extent) -> Out
     return Outline(name=name, rings=[Ring(x=[point[0] for point in ring], y=[point[1] for point in ring]) for ring in rings], z_min=extent[0], z_max=extent[1])
 
 
-def _disc(name: str, pose: Pose, velocity: Point = (0.0, 0.0)) -> Disc:
-    z_min, z_max = _ped_extent(pose.position.z)
-    return Disc(name=name, radius=PED_RADIUS, x=pose.position.x, y=pose.position.y, vx=velocity[0], vy=velocity[1], z_min=z_min, z_max=z_max)
+def _doubles(values: Iterable[float] | np.ndarray) -> array.array:
+    return array.array('d', np.asarray(values, dtype=np.float64).tobytes())
+
+
+def _disc_frame(names: Sequence[str], x: np.ndarray, y: np.ndarray, z: np.ndarray, vx: np.ndarray | None = None, vy: np.ndarray | None = None) -> DiscFrame:
+    zeros = np.zeros(len(names))
+    return DiscFrame(
+        name=list(names),
+        radius=_doubles(np.full(len(names), PED_RADIUS)),
+        x=_doubles(x),
+        y=_doubles(y),
+        vx=_doubles(zeros if vx is None else vx),
+        vy=_doubles(zeros if vy is None else vy),
+        z_min=_doubles(z),
+        z_max=_doubles(z + _PED_HEIGHT),
+    )
+
+
+def _pose_disc_frame(names: Sequence[str], poses: Sequence[Pose]) -> DiscFrame:
+    position = np.array([[pose.position.x, pose.position.y, pose.position.z] for pose in poses], dtype=np.float64).reshape(-1, 3)
+    return _disc_frame(names, position[:, 0], position[:, 1], position[:, 2])
 
 
 def _answer[T](response: T | None) -> T:
@@ -184,8 +230,8 @@ def _answer[T](response: T | None) -> T:
 
 
 def mock_controllers(names: list[str], base: str) -> list[str]:
-    """The controllers flatsim runs on mock hardware: all but the base controller, none when only the joint_state_broadcaster would remain."""
-    rest = [name for name in names if name != base]
+    """The controllers flatsim runs on mock hardware: all but the base and policy controllers, none when only the joint_state_broadcaster would remain."""
+    rest = [name for name in names if name not in (base, POLICY_CONTROLLER)]
     return rest if any(name != 'joint_state_broadcaster' for name in rest) else []
 
 
@@ -193,6 +239,7 @@ class FlatsimSimulator(BaseSim):
     """Mirrors one env into the world of the flatsim server under the env's name prefix, the server steps it and publishes the robots' topics."""
 
     SIM_NAME = 'flatsim'
+    OBJECT_POSES_TOPIC = '/flatsim/object_poses'
 
     def __init__(self, **kwargs: typing.Unpack[SimKwargs]) -> None:
         super().__init__(**kwargs)
@@ -207,7 +254,7 @@ class FlatsimSimulator(BaseSim):
         self._set_robot_pose = self._client(SetRobotPose, 'set_robot_pose')
         self._delete_robot = self._client(DeleteRobot, 'delete_robot')
         self._republish = self._client(Republish, 'republish')
-        self._discs = self.node.create_publisher(Discs, f'{SERVER}/discs', reliable(_TOPIC_QUEUE))
+        self._discs = self.node.create_publisher(DiscFrame, f'{SERVER}/discs', reliable(_TOPIC_QUEUE))
         self._poses = self.node.create_publisher(EntityPoses, f'{SERVER}/poses', reliable(_TOPIC_QUEUE))
 
         self._robots: dict[str, LaunchHandle] = {}
@@ -245,7 +292,7 @@ class FlatsimSimulator(BaseSim):
         await self.step()
         return True
 
-    def _sensors(self, robot: Robot, robot_config: arena_robots.Robot.RobotView) -> list[SensorSpec]:
+    def _sensors(self, robot: Robot, robot_config: arena_robots.Robot.RobotView, rendered: Collection[str]) -> list[SensorSpec]:
         """Sensors the server simulates, a laserscan carrying the caps laser block for a URDF without its sensor."""
         namespace = str(self.node.service_namespace(robot.name))
         laser = robot.caps_of(robot_config).mobile.laser
@@ -259,8 +306,8 @@ class FlatsimSimulator(BaseSim):
                 sensor=sensor.sensor or '',
                 fan=fan if str(sensor.type) == SensorSpec.LASERSCAN else [],
             )
-            for sensor in robot_config.effective_sensors(robot.resolved_request, frames=robot.frames)
-            if str(sensor.type) in _SENSOR_TYPES
+            for sensor in arena_robots.Sensor.simulated(robot_config.effective_sensors(robot.resolved_request, frames=robot.frames))
+            if str(sensor.type) in _SENSOR_TYPES and sensor.sensor not in rendered
         ]
 
     def robot_controllers(self, robot: Robot) -> list[str]:
@@ -357,7 +404,7 @@ class FlatsimSimulator(BaseSim):
                 radius=robot_footprint_radius(caps),
                 drive=drive_model(mobile.planar, holonomic=mobile.is_holonomic, min_turning_radius=mobile.min_turning_radius),
                 urdf=description,
-                sensors=self._sensors(robot, robot_config),
+                sensors=self._sensors(robot, robot_config, rendered_sensors(description, self.RENDERED_SENSORS)),
             )
 
             handle = await self._launch_robot_stack(robot, description)
@@ -383,7 +430,8 @@ class FlatsimSimulator(BaseSim):
         request = SetRobotPose.Request(name=self._name(sim_path), x=pose.position.x, y=pose.position.y, z=pose.position.z, yaw=pose.orientation.to_yaw())
         return _answer(await self._set_robot_pose.call_timeout(request)).success
 
-    async def robot_move(self, robots: Sequence[Robot]) -> Sequence[bool]:
+    async def robot_move(self, robots: Sequence[Robot], *, stand: bool = False) -> Sequence[bool]:
+        del stand
         return await asyncio.gather(*(self.set_robot_pose(robot.sim_path, robot.pose) for robot in robots))
 
     async def robot_delete(self, robots: Sequence[Robot]) -> Sequence[bool]:
@@ -396,7 +444,11 @@ class FlatsimSimulator(BaseSim):
             return None
         z = obstacle.pose.position.z
         span = await obstacle.span() or (z, z + _OBSTACLE_HEIGHT)
-        return _outline(key, [_ring(poly.exterior), *map(_ring, poly.interiors)], span)
+        outline = _outline(key, [_ring(poly.exterior), *map(_ring, poly.interiors)], span)
+        if (mass := await self._loose_mass(obstacle)) is not None:
+            outline.dynamic, outline.mass = True, mass
+            outline.x, outline.y, outline.yaw = obstacle.pose.position.x, obstacle.pose.position.y, obstacle.pose.orientation.to_yaw()
+        return outline
 
     async def _send_outlines(self, outlines: Sequence[Outline]) -> bool:
         if not outlines:
@@ -417,7 +469,19 @@ class FlatsimSimulator(BaseSim):
         return list(_answer(await self._delete_entities.call_timeout(DeleteEntities.Request(names=list(names)))).removed)
 
     async def obstacle_spawn(self, obstacles: Sequence[Obstacle]) -> Sequence[bool]:
-        return await self._add_obstacles([(self._name(obstacle.sim_path), obstacle) for obstacle in obstacles])
+        results = await self._add_obstacles([(self._name(obstacle.sim_path), obstacle) for obstacle in obstacles])
+        for obstacle, ok in zip(obstacles, results, strict=True):
+            if ok and await self._loose_mass(obstacle) is not None:
+                self._track_physics(obstacle)
+        return results
+
+    def _physics_name(self, obstacle: Obstacle) -> str:
+        return self._name(obstacle.sim_path)
+
+    def _physics_pose(self, obstacle: Obstacle, pose: Pose) -> Pose:
+        last = obstacle.pose.orientation
+        turn = Orientation.from_yaw(pose.orientation.to_yaw() - last.to_yaw())
+        return Pose(position=Position(pose.position.x, pose.position.y, obstacle.pose.position.z), orientation=turn * last)
 
     async def obstacle_move(self, obstacles: Sequence[Obstacle]) -> Sequence[bool]:
         return await self._add_obstacles([(self._name(obstacle.sim_path), obstacle) for obstacle in obstacles])
@@ -435,28 +499,32 @@ class FlatsimSimulator(BaseSim):
         await self.obstacle_spawn(obstacles)
 
     async def pedestrian_spawn(self, pedestrians: Sequence[DynamicObstacle]) -> Sequence[bool]:
-        discs = [_disc(self._name(pedestrian.sim_path), pedestrian.pose) for pedestrian in pedestrians]
-        self._pedestrians.update(disc.name for disc in discs)
-        self._discs.publish(Discs(discs=discs))
+        names = [self._name(pedestrian.sim_path) for pedestrian in pedestrians]
+        self._pedestrians.update(names)
+        self._discs.publish(_pose_disc_frame(names, [pedestrian.pose for pedestrian in pedestrians]))
         return tuple(True for _ in pedestrians)
 
     async def pedestrian_move(self, pedestrians: Sequence[DynamicObstacle]) -> Sequence[bool]:
         known = [self._name(pedestrian.sim_path) in self._pedestrians for pedestrian in pedestrians]
-        self._discs.publish(Discs(discs=[_disc(self._name(pedestrian.sim_path), pedestrian.pose) for pedestrian, ok in zip(pedestrians, known, strict=True) if ok]))
+        moved = [pedestrian for pedestrian, ok in zip(pedestrians, known, strict=True) if ok]
+        self._discs.publish(_pose_disc_frame([self._name(pedestrian.sim_path) for pedestrian in moved], [pedestrian.pose for pedestrian in moved]))
         return tuple(known)
 
     async def pedestrian_delete(self, pedestrians: Sequence[DynamicObstacle]) -> Sequence[bool]:
         names = [self._name(pedestrian.sim_path) for pedestrian in pedestrians]
         known = tuple(name in self._pedestrians for name in names)
         self._pedestrians.difference_update(names)
-        self._discs.publish(Discs(removed=names))
+        self._discs.publish(DiscFrame(removed=names))
         return known
 
-    async def pedestrian_update(self, pedestrians: Pedestrians) -> Sequence[bool]:
-        discs = [_disc(self._name(pedestrian.name), Pose.from_msg(pedestrian.pose), (pedestrian.twist.linear.x, pedestrian.twist.linear.y)) for pedestrian in pedestrians.pedestrians]
-        self._pedestrians.update(disc.name for disc in discs)
-        self._discs.publish(Discs(discs=discs))
-        return tuple(True for _ in pedestrians.pedestrians)
+    async def pedestrian_update(self, frame: PedestrianFrame) -> Sequence[bool]:
+        names = [self._name(name) for name in frame.name]
+        count = len(names)
+        position = np.frombuffer(frame.position, dtype=np.float64).reshape(count, 3)
+        linear = np.frombuffer(frame.linear, dtype=np.float64).reshape(count, 3)
+        self._pedestrians.update(names)
+        self._discs.publish(_disc_frame(names, position[:, 0], position[:, 1], position[:, 2], linear[:, 0], linear[:, 1]))
+        return tuple(True for _ in names)
 
     async def spawn_walls(self, walls: Sequence[Wall], clear_existing: bool = True) -> bool:
         if clear_existing:
@@ -491,12 +559,12 @@ class FlatsimSimulator(BaseSim):
         discs = list(self._pedestrians)
         self._pedestrians.clear()
         if discs:
-            self._discs.publish(Discs(removed=discs))
+            self._discs.publish(DiscFrame(removed=discs))
         await self._remove(names)
         return True
 
-    async def spawn_box(self, name: str, size: tuple[float, float, float], pose: Pose, material: MaterialIdentifier | None = None, *, velocity: tuple[float, float, float] | None = None, comb: bool = False) -> bool:
-        del material, velocity, comb
+    async def spawn_box(self, name: str, size: tuple[float, float, float], pose: Pose, material: MaterialIdentifier | None = None, *, velocity: tuple[float, float, float] | None = None, comb: bool = False, in_wall: bool = False) -> bool:
+        del material, velocity, comb, in_wall
         z_min, z_max = _box_extent(pose, size[2])
         box = Box(name=self._name(name), size_x=size[0], size_y=size[1], x=pose.position.x, y=pose.position.y, yaw=pose.orientation.to_yaw(), z_min=z_min, z_max=z_max)
         response = _answer(await self._spawn_boxes.call_timeout(SpawnBoxes.Request(boxes=[box])))

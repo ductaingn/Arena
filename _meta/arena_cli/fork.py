@@ -18,7 +18,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator
 
 from arena_cli import features, venv_store
 from arena_cli.common import CLIError, Verb, _env, make_verb
@@ -36,6 +36,35 @@ _PRUNE_GRACE_S = 600
 _DEV_SRC = "/opt/arena_ws/.dev-src"
 _SOURCED = 'source /opt/arena_ws/source >/dev/null; eval "$1"'
 _SOURCE_DIR = "/opt/arena_ws/.fork-source"
+_DOMAIN_RE = re.compile(r"(\d+)(?:-(\d+))?")
+_CLAIM_RE = re.compile(r"__d(\d+)\.claim$")
+_CPU_LIST_RE = re.compile(r"\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*")
+_HOST_SCAN = """
+import fcntl, os, re, sys
+claims, proc = os.path.join(sys.argv[1], sys.argv[2]), sys.argv[3]
+for name in sorted(os.listdir(claims)) if os.path.isdir(claims) else []:
+    try:
+        with open(os.path.join(claims, name), "rb") as f:
+            if re.fullmatch(rb".+ training lanes, pid \\d+\\n", f.read()):
+                fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                continue
+    except OSError:
+        pass
+    print("claim", name)
+counts = {}
+for pid in filter(str.isdigit, os.listdir(proc)):
+    try:
+        with open(os.path.join(proc, pid, "environ"), "rb") as f:
+            env = f.read().split(b"\\0")
+    except OSError:
+        continue
+    for entry in env:
+        if entry.startswith(b"ROS_DOMAIN_ID="):
+            value = entry[14:].decode(errors="replace")
+            counts[value] = counts.get(value, 0) + 1
+for value, n in sorted(counts.items()):
+    print("process", value, n)
+"""
 
 
 @dataclasses.dataclass
@@ -359,18 +388,67 @@ def _dds_domains() -> set[int]:
     return domains
 
 
-def _free_domain() -> int:
-    """Lowest ROS domain from ARENA_FORK_DOMAIN_BASE up that no fork holds, no running container uses and no ROS process has bound."""
+def _domains(var: str) -> set[int]:
+    """ROS domains the comma-separated domains and `a-b` ranges in env var `var` name, empty when unset."""
+    domains: set[int] = set()
+    for entry in filter(None, (e.strip() for e in os.environ.get(var, "").split(","))):
+        m = _DOMAIN_RE.fullmatch(entry)
+        if m is None or int(m[1]) > int(m[2] or m[1]) or int(m[2] or m[1]) > 232:
+            raise CLIError(f"{var}: '{entry}' is no ROS domain or range like 70-101 within 0-232, set comma-separated domains and ranges in .env, e.g. {var}=20-69,90")
+        domains.update(range(int(m[1]), int(m[2] or m[1]) + 1))
+    return domains
+
+
+def _scan_holders(text: str) -> dict[int, list[str]]:
+    """Domain -> holders in the claim and process lines of the host scan."""
+    held: dict[int, list[str]] = {}
+    for line in text.splitlines():
+        kind, _, rest = line.partition(" ")
+        if kind == "claim" and (m := _CLAIM_RE.search(rest)):
+            held.setdefault(int(m[1]), []).append(f"claim {rest}")
+        elif kind == "process" and len(rest.split()) == 2 and rest.split()[0].isdigit():
+            value, n = rest.split()
+            held.setdefault(int(value), []).append(f"{n} process{'' if n == '1' else 'es'}")
+    return held
+
+
+def _host_holders() -> dict[int, list[str]]:
+    """Domain -> claim files in ARENA_DOMAIN_CLAIMS_DIR (default ~/tmp/box-lanes on the host) and host processes running with it as ROS_DOMAIN_ID, read by a helper container, empty without a container engine."""
+    if features.engine_output(["ps", "-q"]) is None:
+        return {}
+    claims = os.environ.get("ARENA_DOMAIN_CLAIMS_DIR")
+    source, rel = (claims, ".") if claims else (os.path.dirname(_env("HOST_ARENA_WS_DIR")), os.path.join("tmp", "box-lanes"))
+    argv = ["run", "--rm", "--pid", "host", "--network", "none", "--user", "0", "--cap-add", "SYS_PTRACE", "-v", f"{source}:/claims:ro"]
+    out = features.engine_output([*argv, "--entrypoint", "python3", _env("ARENA_IMAGE"), "-c", _HOST_SCAN, "/claims", rel, "/proc"])
+    if out is None:
+        raise CLIError(f"could not read the claim files in {os.path.join(source, rel)} and the host's process environments through a helper container on {_env('ARENA_IMAGE')}")
+    return _scan_holders(out)
+
+
+def _held_domains() -> dict[int, list[str]]:
+    """Domain -> what holds it: forks, running containers' ROS_DOMAIN_ID, bound RTPS ports, claim files and host processes' ROS_DOMAIN_ID."""
     root = _root()
-    held = {_domain(name) for name in os.listdir(root) if os.path.isfile(os.path.join(root, name, "domain"))} if os.path.isdir(root) else set()
-    held |= {int(d) for d in _used_domains() if d.isdigit()}
-    held |= _dds_domains()
-    domain = int(os.environ.get("ARENA_FORK_DOMAIN_BASE", "20"))
-    while domain in held:
-        domain += 1
-    if domain > 232:
-        raise CLIError("no free ROS domain up to 232, delete a fork or lower ARENA_FORK_DOMAIN_BASE in .env")
-    return domain
+    held: dict[int, list[str]] = {}
+    for name in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+        if os.path.isfile(os.path.join(root, name, "domain")):
+            held.setdefault(_domain(name), []).append(f"fork {name}")
+    for domain, container in _used_domains().items():
+        if domain.isdigit():
+            held.setdefault(int(domain), []).append(f"container {container}")
+    for domain in _dds_domains():
+        held.setdefault(domain, []).append("bound RTPS port")
+    for domain, holders in _host_holders().items():
+        held.setdefault(domain, []).extend(holders)
+    return dict(sorted(held.items()))
+
+
+def _free_domain() -> int:
+    """Lowest ROS domain in ARENA_FORK_DOMAINS (default ARENA_FORK_DOMAIN_BASE up to 232) and not in ARENA_FORK_DOMAINS_DENY that nothing in `_held_domains` holds."""
+    allowed = _domains("ARENA_FORK_DOMAINS") if os.environ.get("ARENA_FORK_DOMAINS") else set(range(int(os.environ.get("ARENA_FORK_DOMAIN_BASE", "20")), 233))
+    free = sorted(allowed - _domains("ARENA_FORK_DOMAINS_DENY") - _held_domains().keys())
+    if not free:
+        raise CLIError("no free ROS domain in ARENA_FORK_DOMAINS (default ARENA_FORK_DOMAIN_BASE up to 232) minus ARENA_FORK_DOMAINS_DENY, delete a fork or widen the range in .env")
+    return free[0]
 
 
 def _containers() -> dict[str, dict[str, str]]:
@@ -455,18 +533,24 @@ def _delete(fork: str, forks: dict[str, dict[str, str]]) -> None:
         _prune()
 
 
-def _pool(n: int) -> list[str]:
-    """Run N pool forks on a release of the dev tree as it is now, recreating pool forks on older releases."""
-    release = _release()
-    forks = _forks()
+def _pool_forks(n: int, forks: dict[str, dict[str, str]], busy: Collection[str]) -> list[str]:
+    """The n lowest pool fork names p1, p2, ... that are neither kept forks nor busy."""
     pool: list[str] = []
     i = 0
     while len(pool) < n:
         i += 1
         fork = f"p{i}"
-        if fork in forks and forks[fork]["kind"] == "kept":
-            continue
-        pool.append(fork)
+        if fork not in busy and not (fork in forks and forks[fork]["kind"] == "kept"):
+            pool.append(fork)
+    return pool
+
+
+def _pool(n: int, busy: Collection[str] = ()) -> list[str]:
+    """Run N pool forks that are not busy on a release of the dev tree as it is now, recreating pool forks on older releases."""
+    release = _release()
+    forks = _forks()
+    pool = _pool_forks(n, forks, busy)
+    for fork in pool:
         if fork in forks and forks[fork]["release"] != release:
             _delete(fork, forks)
             del forks[fork]
@@ -504,9 +588,11 @@ def new(argv: list[str]) -> None:
     source's robots, features, builds, commits and uncommitted edits, and its
     own edits, builds and commits land in build/.forks/<fork> without touching
     the source. It has its own hostname, gz partition and the lowest ROS domain
-    from ARENA_FORK_DOMAIN_BASE (default 20) up that no fork holds and no
-    running container or ROS process uses, and ARENA_FORK_CPUS and
-    ARENA_FORK_MEM in .env cap it. It stays until `arena fork down <fork>`
+    that `arena fork domains` does not list as held, among
+    ARENA_FORK_DOMAINS (comma-separated domains and a-b ranges, default
+    ARENA_FORK_DOMAIN_BASE, 20, up to 232) minus ARENA_FORK_DOMAINS_DENY,
+    and ARENA_FORK_CPUS and ARENA_FORK_MEM in .env cap it, ARENA_FORK_SHM
+    sizes its /dev/shm (default 1g). It stays until `arena fork down <fork>`
     names it.
     """
     usage = "usage: arena fork new [<fork>] [--from <source>]"
@@ -568,6 +654,24 @@ def ls(argv: list[str]) -> None:
         print(f"{rid:<17}{meta.get('created', '?'):<21}{changed:>9}{copied / 1e9:>9.2f}GB  {using or '-'}{tag}")
 
 
+def domains(argv: list[str]) -> None:
+    """List the ROS domains in use or held on this machine and what holds each.
+
+    `arena fork domains`, in the dev container or a fork. A domain is held
+    when a fork owns it, a running container sets it, a ROS process has bound
+    one of its RTPS ports, a process on the host runs with it as
+    ROS_DOMAIN_ID, or a claim file `<owner>__<lane>__d<domain>.claim` in
+    ARENA_DOMAIN_CLAIMS_DIR (default ~/tmp/box-lanes on the host) books it.
+    `arena fork new` takes none of them. Book a domain for a run that has not
+    started yet with a claim file.
+    """
+    if argv:
+        raise CLIError("unexpected arguments, usage: arena fork domains")
+    print(f"{'DOMAIN':<8}HELD BY")
+    for domain, holders in _held_domains().items():
+        print(f"{domain:<8}{', '.join(holders)}")
+
+
 def exec_(argv: list[str]) -> None:
     """Open a shell in a fork, or run a command there.
 
@@ -610,6 +714,123 @@ def split_lanes(argv: list[str]) -> tuple[int | None, list[str]]:
                 raise CLIError(f"--lanes takes a lane count >= 1, got '{value}'")
             return int(value), argv[:i] + argv[i + (1 if "=" in a else 2) :]
     return None, argv
+
+
+def _cpu_list(text: str) -> list[int]:
+    """CPU numbers of a kernel CPU list such as `0-3,16-19`."""
+    if not _CPU_LIST_RE.fullmatch(text.strip()):
+        raise CLIError(f"'{text}' is no CPU list, expected numbers and ranges like 0-3,16-19")
+    cpus: list[int] = []
+    for part in text.strip().split(","):
+        low, _, high = part.partition("-")
+        cpus.extend(range(int(low), int(high or low) + 1))
+    return sorted(set(cpus))
+
+
+def _cpu_text(cpus: Iterable[int]) -> str:
+    """Kernel CPU list of the given CPU numbers, ranges merged."""
+    ranges: list[list[int]] = []
+    for cpu in sorted(set(cpus)):
+        if ranges and cpu == ranges[-1][1] + 1:
+            ranges[-1][1] = cpu
+        else:
+            ranges.append([cpu, cpu])
+    return ",".join(str(low) if low == high else f"{low}-{high}" for low, high in ranges)
+
+
+def _topology(allowed: Iterable[int] | None = None, sys_cpu: str = "/sys/devices/system/cpu") -> list[list[tuple[int, ...]]]:
+    """The L3 cache groups of the allowed CPUs (default: this process's affinity), each a list of cores as SMT sibling tuples."""
+    usable = set(os.sched_getaffinity(0) if allowed is None else allowed)
+    groups: dict[str, list[tuple[int, ...]]] = {}
+    seen: set[int] = set()
+    for cpu in sorted(usable):
+        if cpu in seen:
+            continue
+        base = pathlib.Path(sys_cpu, f"cpu{cpu}")
+        siblings_file = base / "topology" / "thread_siblings_list"
+        siblings = tuple(c for c in _cpu_list(siblings_file.read_text()) if c in usable) if siblings_file.is_file() else (cpu,)
+        l3_file = base / "cache" / "index3" / "shared_cpu_list"
+        l3 = l3_file.read_text().strip() if l3_file.is_file() else ""
+        seen.update(siblings)
+        groups.setdefault(l3, []).append(siblings)
+    return list(groups.values())
+
+
+def lane_cpusets(n: int, groups: list[list[tuple[int, ...]]]) -> list[str]:
+    """CPU lists for n lanes: whole L3 groups dealt round robin while groups outnumber lanes, else lanes round robin over the groups, each lane a contiguous share of its group's cores with their SMT siblings."""
+    if n < len(groups):
+        return [_cpu_text(cpu for group in groups[lane::n] for core in group for cpu in core) for lane in range(n)]
+    sets = [""] * n
+    for g, cores in enumerate(groups):
+        lanes = list(range(g, n, len(groups)))
+        for j, lane in enumerate(lanes):
+            if len(lanes) <= len(cores):
+                chunk = cores[j * len(cores) // len(lanes) : (j + 1) * len(cores) // len(lanes)]
+            else:
+                chunk = [cores[j % len(cores)]]
+            sets[lane] = _cpu_text(cpu for core in chunk for cpu in core)
+    return sets
+
+
+def _lane_holds(root: str) -> dict[str, list[int]]:
+    """Fork -> CPUs of the live --lanes run holding it, from the `lane` files in root that a run keeps locked."""
+    holds: dict[str, list[int]] = {}
+    for name in os.listdir(root) if os.path.isdir(root) else []:
+        try:
+            with open(os.path.join(root, name, "lane")) as lane:
+                try:
+                    fcntl.flock(lane, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    text = lane.read().strip()
+                    holds[name] = _cpu_list(text) if text else []
+        except OSError:
+            continue
+    return holds
+
+
+def _hold_lane(root: str, fork: str, cpus: str | None) -> int:
+    """Lock fork's `lane` file in root with its CPU list for as long as the returned descriptor stays open."""
+    path = os.path.join(root, fork, "lane")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    staged = f"{path}.{os.getpid()}"
+    fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    os.write(fd, f"{cpus or ''}\n".encode())
+    os.replace(staged, path)
+    return fd
+
+
+def split_lane_cpus(n: int, argv: list[str], held: Iterable[int] = ()) -> tuple[list[str] | None, list[str]]:
+    """Take `--lane-cpus auto|off|<cpus>/<cpus>/...` out of argv, returning the CPU list of each of the n lanes (None for off, auto avoids the held CPUs) and the rest."""
+    value = _flag(argv, "--lane-cpus")
+    if value == "":
+        raise CLIError("--lane-cpus needs a value: 'auto' (default, lanes spread over the L3 caches), 'off' (no pinning) or one CPU list per lane separated by '/' (e.g. 16-19/20-23)")
+    value = value or "auto"
+    rest = [a for i, a in enumerate(argv) if not (a.startswith("--lane-cpus=") or a == "--lane-cpus" or (i and argv[i - 1] == "--lane-cpus"))]
+    if value == "off":
+        return None, rest
+    if value == "auto":
+        free = set(os.sched_getaffinity(0)) - set(held)
+        if not free:
+            raise CLIError("every CPU this process may use is held by other --lanes runs: wait for them, or pass --lane-cpus off or one CPU list per lane")
+        return lane_cpusets(n, _topology(free)), rest
+    sets = value.split("/")
+    if len(sets) != n:
+        raise CLIError(f"--lane-cpus got {len(sets)} CPU lists for {n} lanes: give one per lane separated by '/' (e.g. 16-19/20-23), 'auto' (default, lanes spread over the L3 caches) or 'off' (no pinning)")
+    lists = [_cpu_list(s) for s in sets]
+    usable = os.sched_getaffinity(0)
+    if missing := {c for cpus in lists for c in cpus} - usable:
+        raise CLIError(f"--lane-cpus names CPUs {_cpu_text(missing)} this process may not run on, it may use {_cpu_text(usable)}")
+    if shared := {c for i, cpus in enumerate(lists) for c in cpus if any(c in other for other in lists[i + 1 :])}:
+        raise CLIError(f"--lane-cpus gives CPUs {_cpu_text(shared)} to more than one lane: give each lane its own CPUs, or pass 'auto'")
+    return [_cpu_text(cpus) for cpus in lists], rest
+
+
+def lane_command(argv: list[str], cpus: str | None) -> str:
+    """Shell command running argv in a lane, pinning its own shell to the lane's CPU list (printing the affinity it got) when it has one."""
+    if cpus is None:
+        return shlex.join(argv)
+    return f'taskset -cp {shlex.quote(cpus)} $$ >/dev/null && echo "lanes: $(taskset -pc $$)" && {shlex.join(argv)}'
 
 
 def split_viz(argv: list[str]) -> tuple[bool, str | None, list[str]]:
@@ -667,19 +888,34 @@ def run_shared(n: int, args: list[str]) -> None:
         args = [*args, "--run-id", run_id]
     data_root = _flag(args, "--data-root") or "$ARENA_DATA_DIR/benchmarks"
     viz, viz_port, args = split_viz(args)
-    dashboard = _start_dashboard(run_id, viz_port, _flag(args, "--data-root")) if viz else None
-    try:
-        _run_lanes(n, args, run_id, data_root)
-    finally:
-        if dashboard is not None:
-            _stop_dashboard(dashboard)
+    with contextlib.ExitStack() as held:
+        os.makedirs(_root(), exist_ok=True)
+        with open(os.path.join(_root(), ".lanes.lock"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            holds = _lane_holds(_root())
+            cpusets, args = split_lane_cpus(n, args, (c for cpus in holds.values() for c in cpus))
+            pool = _pool(n, holds)
+            locks = {fork: _hold_lane(_root(), fork, cpus) for fork, cpus in zip(pool, cpusets or [None] * n, strict=True)}
+            for fd in locks.values():
+                held.callback(os.close, fd)
+        dashboard = _start_dashboard(run_id, viz_port, _flag(args, "--data-root")) if viz else None
+        try:
+            _run_lanes(locks, args, run_id, data_root, cpusets)
+        finally:
+            if dashboard is not None:
+                _stop_dashboard(dashboard)
 
 
-def _run_lanes(n: int, args: list[str], run_id: str, data_root: str) -> None:
-    pool = _pool(n)
+def _lane_client(cmd: list[str], env: dict[str, str], lock: int) -> subprocess.Popen[str]:
+    """Start a lane's client in its own session, holding the lane's lock for as long as it runs."""
+    return subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True, pass_fds=(lock,))
 
+
+def _run_lanes(locks: dict[str, int], args: list[str], run_id: str, data_root: str, cpusets: list[str] | None) -> None:
+    pool = list(locks)
     token = secrets.token_hex(4)
-    cmd = shlex.join(["arena", "evaluation", "benchmark", *args, "--shared", token])
+    argv = ["arena", "evaluation", "benchmark", *args, "--shared", token]
+    lane_cpus = dict(zip(pool, cpusets or [None] * len(pool), strict=True))
     procs: dict[str, subprocess.Popen[str]] = {}
 
     def pump(fork: str, proc: subprocess.Popen[str]) -> None:
@@ -688,8 +924,10 @@ def _run_lanes(n: int, args: list[str], run_id: str, data_root: str) -> None:
 
     print(f"lanes: run {run_id} on {' '.join(pool)}, token {token}", flush=True)
     for fork in pool:
-        compose = ["bash", "-c", 'arena_docker_compose "$@"', "arena_docker_compose", "exec", "-T", "arena", "/entrypoint.sh", "bash", "--norc", "-c", _SOURCED, "bash", cmd]
-        procs[fork] = subprocess.Popen(compose, env=_fork_env(fork), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        if lane_cpus[fork] is not None:
+            print(f"lanes: {fork} on CPUs {lane_cpus[fork]}", flush=True)
+        compose = ["bash", "-c", 'arena_docker_compose "$@"', "arena_docker_compose", "exec", "-T", "arena", "/entrypoint.sh", "bash", "--norc", "-c", _SOURCED, "bash", lane_command(argv, lane_cpus[fork])]
+        procs[fork] = _lane_client(compose, _fork_env(fork), locks[fork])
     pumps = [threading.Thread(target=pump, args=(fork, proc), daemon=True) for fork, proc in procs.items()]
     for th in pumps:
         th.start()
@@ -751,6 +989,7 @@ COMMANDS: dict[str, Verb] = {
     for v in [
         make_verb("new", new, title="New Fork"),
         make_verb("ls", ls),
+        make_verb("domains", domains),
         make_verb("exec", exec_, passthrough=True),
         make_verb("down", down, title="Delete Fork"),
     ]
